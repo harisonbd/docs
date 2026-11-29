@@ -970,6 +970,7 @@ function safeName(name) {
   return (name.replace(/\.(txt|md|markdown|docx|odt|pdf|xlsx|xls|ods|csv|epub)$/i, '').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'document');
 }
 function download(blob, filename) {
+  if (window.PDNative) { saveInApp(blob, filename); return; } // Android app: a WebView can't download (see "Android app")
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = filename;
@@ -2173,6 +2174,17 @@ setInterval(syncWake, 30000);
 // Any website can send a file to that address, so each item is imported only after "Add <name>?".
 // Cancel leaves it out: the item is already removed from the inbox before the question.
 const askAdd = (name) => ask({ title: 'Add ' + name + '?', message: 'This was shared with Pocket Docs.', buttons: [{ label: 'Cancel', value: false }, { label: 'Add', value: true, primary: true }] });
+// A text or link shared from another app becomes a new text document (after "Add <name>?").
+async function addSharedText({ title = '', text = '', url = '' }) {
+  const body = [text, url && !text.includes(url) ? url : ''].filter(Boolean).join('\n');
+  if (!body.trim()) return null;
+  const textName = (title || body.split('\n')[0]).slice(0, 60).trim() || 'Shared text';
+  if (!(await askAdd(textName))) return null;
+  const now = Date.now();
+  const doc = { id: newId(), name: textName, kind: 'text', format: 'txt', text: body, created: now, updated: now, saved: true };
+  await dbPut(doc);
+  return doc;
+}
 async function receiveShared() {
   if (!new URLSearchParams(location.search).has('shared')) return;
   history.replaceState(null, '', location.pathname);
@@ -2184,14 +2196,7 @@ async function receiveShared() {
     await inbox.delete(req);
     if (!res) continue;
     if (req.url.endsWith('/__shared/text')) {
-      const { title = '', text = '', url = '' } = await res.json().catch(() => ({}));
-      const body = [text, url && !text.includes(url) ? url : ''].filter(Boolean).join('\n');
-      if (!body.trim()) continue;
-      const textName = (title || body.split('\n')[0]).slice(0, 60).trim() || 'Shared text';
-      if (!(await askAdd(textName))) continue;
-      const now = Date.now();
-      last = { id: newId(), name: textName, kind: 'text', format: 'txt', text: body, created: now, updated: now, saved: true };
-      await dbPut(last);
+      last = (await addSharedText(await res.json().catch(() => ({})))) || last;
     } else {
       const name = decodeURIComponent(res.headers.get('X-Name') || 'shared');
       if (!(await askAdd(name))) continue;
@@ -2203,13 +2208,97 @@ async function receiveShared() {
   if (last) openDoc(last);
 }
 
+/* ---------- Android app (tools/apk, from GitHub Releases / Obtainium) ---------- */
+// In the app the page gets window.PDNative (tools/apk/MainActivity.java). It does what a WebView can't:
+// "Export" saves to Downloads, and files from "Open with Pocket Docs" or other apps' Share menu come in here.
+// On the website none of this runs.
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => { const s = String(r.result); resolve(s.slice(s.indexOf(',') + 1)); };
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+async function saveInApp(blob, filename) {
+  try {
+    const ok = window.PDNative.saveFile(filename, blob.type || '', await blobToBase64(blob));
+    toast(ok ? 'Saved to Downloads: ' + filename : 'Couldn’t save the file');
+  } catch { toast('Couldn’t save the file'); }
+}
+// Reads an incoming file from the app in 2 MB pieces (one huge string could stop the app).
+const APP_CHUNK = 2 * 1024 * 1024;
+async function readIncoming(item) {
+  const parts = [];
+  for (let at = 0; at < item.size; at += APP_CHUNK) {
+    const b64 = window.PDNative.readChunk(item.id, at, APP_CHUNK);
+    if (!b64) throw new Error('Pocket Docs could not read “' + item.name + '”.');
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    parts.push(bytes);
+    await new Promise((r) => setTimeout(r, 0)); // let the screen update between pieces
+  }
+  return new File(parts, item.name || 'shared', { type: item.mime || '' });
+}
+// Back to the list as with the Back button, but only when the open document has no unsaved changes.
+function closeCleanDoc() {
+  if (!current) return Promise.resolve(true);
+  if (!current.saved || isDirty()) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const done = () => resolve(!current);
+    window.addEventListener('popstate', () => setTimeout(done, 0), { once: true });
+    setTimeout(done, 1500);
+    history.back();
+  });
+}
+let incomingBusy = false, incomingAgain = false;
+window.pdIncoming = async () => {
+  if (!window.PDNative) return;
+  if (incomingBusy) { incomingAgain = true; return; }
+  incomingBusy = true;
+  try {
+    do {
+      incomingAgain = false;
+      let items = [];
+      try { items = JSON.parse(window.PDNative.takeIncoming() || '[]'); } catch { items = []; }
+      if (!items.length) continue;
+      let last = null;
+      for (const item of items) {
+        try {
+          if (item.error === 'tooBig') await info('File too large', '“' + (item.name || 'This file') + '” is bigger than 100 MB. Pocket Docs can’t open it.');
+          else if (item.error) await info('Couldn’t open the file', 'Pocket Docs could not read “' + (item.name || 'this file') + '”.');
+          else if (item.id) {
+            // "Open with Pocket Docs": you chose the file, so it opens. From a Share menu: "Add <name>?" first, as on the website.
+            if (item.via === 'share' && !(await askAdd(item.name || 'shared'))) continue;
+            if (item.size > APP_CHUNK) toast('Opening ' + item.name + ' …');
+            last = (await importFile(await readIncoming(item))) || last;
+          } else if (item.text) {
+            last = (await addSharedText(item)) || last;
+          }
+        } catch (err) {
+          await info('Couldn’t open the file', err?.message || String(err));
+        } finally {
+          if (item.id) window.PDNative.dropIncoming(item.id);
+        }
+      }
+      await renderList();
+      if (last) {
+        if (await closeCleanDoc()) openDoc(last);
+        else toast('Added to your documents: ' + last.name); // unsaved changes stay open
+      }
+    } while (incomingAgain);
+  } finally { incomingBusy = false; }
+};
+
 /* ---------- Start ---------- */
-const APP_VERSION = 17; // keep in step with VERSION in sw.js
+const APP_VERSION = 18; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
 renderList().catch(storageFailed);
 receiveShared().catch(() => toast('Storage unavailable'));
+window.pdIncoming().catch(() => toast('Storage unavailable'));
 if ('serviceWorker' in navigator) {
   // When an update of the app arrives, reload — but only on the document list, so nothing unsaved is lost.
   const hadWorker = !!navigator.serviceWorker.controller;

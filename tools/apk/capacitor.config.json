@@ -1,0 +1,16 @@
+{
+  "appId": "io.github.harisonbd.pocketdocs",
+  "appName": "Pocket Docs",
+  "webDir": "www",
+  "appendUserAgent": "PocketDocsApp/1",
+  "backgroundColor": "#1f2b44",
+  "server": {
+    "url": "https://harisonbd.github.io/docs/",
+    "cleartext": false,
+    "errorPath": "index.html"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  }
+}
