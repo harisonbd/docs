@@ -141,12 +141,16 @@
   #sheetWrap[hidden] { display: none; }
   #sheetTable { border-collapse: separate; border-spacing: 0; font-size: calc(var(--doc-font, 18px) * .85); line-height: 1.35; }
   #sheetTable th, #sheetTable td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 6px 8px; text-align: left; vertical-align: top; }
-  #sheetTable td { min-width: 3em; max-width: 14em; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); color: var(--text); }
+  #sheetTable td { min-width: 3em; max-width: calc(100vw - 4em); white-space: pre-wrap; overflow-wrap: anywhere; background: var(--surface); color: var(--text); }
   #sheetTable td.n { text-align: right; white-space: nowrap; }
   #sheetTable th { position: sticky; z-index: 1; background: var(--bg); color: var(--muted); font-weight: 400; }
   #sheetTable thead th { top: 0; z-index: 2; text-align: center; }
   #sheetTable tbody th { left: 0; text-align: right; }
   #sheetTable thead th:first-child { left: 0; z-index: 3; }
+  /* Drag the short line at the right of a column letter to change the column's width; double-tap it to undo */
+  #sheetTable .grip { position: absolute; top: 0; bottom: 0; right: -14px; width: 28px; z-index: 4; touch-action: none; cursor: col-resize; }
+  #sheetTable .grip::after { content: ''; position: absolute; left: 12px; top: 22%; bottom: 22%; width: 4px; border-radius: 2px; background: var(--muted); opacity: .6; }
+  #sheetTable .grip.on::after { background: var(--accent); opacity: 1; top: 0; bottom: 0; }
   #sheetWrap.editing td { cursor: pointer; }
   #sheetWrap.editing td:active { outline: 2px solid var(--accent); outline-offset: -2px; }
   #sheetTable td.hit { background: #ffe066; color: #1c1c1e; }
@@ -402,7 +406,7 @@ async function docOptions(doc) {
     if (name !== null && name.trim()) { doc.name = name.trim(); doc.updated = Date.now(); await dbPut(doc); renderList(); }
   } else if (choice === 'delete') {
     const ok = await ask({ title: 'Delete document?', message: `“${doc.name}” will be removed from this app. This can't be undone.`, buttons: [{ label: 'Cancel', value: false }, { label: 'Delete', value: true, danger: true }] });
-    if (ok) { await dbDel(doc.id); forgetPos(doc.id); saveBookmarks(doc.id, []); searchCache.delete(doc.id); renderList(); toast('Deleted'); }
+    if (ok) { await dbDel(doc.id); forgetPos(doc.id); store(cwKey(doc.id), null); saveBookmarks(doc.id, []); searchCache.delete(doc.id); renderList(); toast('Deleted'); }
   }
 }
 
@@ -1237,7 +1241,7 @@ function renderSheet(keepScroll = false) {
   const rows = Math.min(r.e.r + 1, MAX_ROWS), cols = Math.min(r.e.c + 1, MAX_COLS);
   const letters = [];
   for (let c = 0; c < cols; c++) letters.push(XLSX.utils.encode_col(c));
-  let html = '<thead><tr><th></th>' + letters.map((l) => '<th>' + l + '</th>').join('') + '</tr></thead><tbody>';
+  let html = '<thead><tr><th></th>' + letters.map((l, c) => '<th>' + l + '<span class="grip" data-c="' + c + '"></span></th>').join('') + '</tr></thead><tbody>';
   let anyOld = false;
   for (let row = 0; row < rows; row++) {
     html += '<tr><th>' + (row + 1) + '</th>';
@@ -1251,6 +1255,7 @@ function renderSheet(keepScroll = false) {
     html += '</tr>';
   }
   els.sheetTable.innerHTML = html + '</tbody>';
+  applyColWidths();
   const cut = [], notes = [];
   if (r.e.r + 1 > MAX_ROWS) cut.push(`the first ${MAX_ROWS.toLocaleString()} of ${(r.e.r + 1).toLocaleString()} rows`);
   if (r.e.c + 1 > MAX_COLS) cut.push(`the first ${MAX_COLS} of ${r.e.c + 1} columns`);
@@ -1258,6 +1263,47 @@ function renderSheet(keepScroll = false) {
   if (anyOld) notes.push('Cells with an orange corner may show an old value: Pocket Docs can’t calculate their formula.');
   els.sheetNote.textContent = notes.join('\n');
 }
+// Column widths you set by dragging, per document and sheet: localStorage 'cw:<id>' = { sheetName: { column: px } }.
+// Columns you didn't drag grow by themselves up to the screen width.
+const cwKey = (id) => 'cw:' + id;
+function loadColWidths(id) { try { return JSON.parse(load(cwKey(id))) || {}; } catch { return {}; } }
+const colStyle = document.createElement('style');
+document.head.append(colStyle);
+function applyColWidths() {
+  const w = sheet ? loadColWidths(sheet.doc.id)[sheet.wb.SheetNames[sheet.idx]] || {} : {};
+  colStyle.textContent = Object.entries(w).map(([c, px]) =>
+    `#sheetTable tr > :nth-child(${+c + 2}) { width: ${px}px; min-width: ${px}px; max-width: ${px}px; }`).join('\n');
+}
+function setColWidth(c, px) {
+  const id = sheet.doc.id, name = sheet.wb.SheetNames[sheet.idx], all = loadColWidths(id);
+  const w = all[name] || {};
+  if (px === null) delete w[c]; else w[c] = px;
+  if (Object.keys(w).length) all[name] = w; else delete all[name];
+  store(cwKey(id), Object.keys(all).length ? JSON.stringify(all) : null);
+  applyColWidths();
+}
+let gripDrag = null, gripTap = { c: -1, t: 0 };
+els.sheetTable.addEventListener('pointerdown', (e) => {
+  const g = e.target.closest('.grip');
+  if (!g || !sheet) return;
+  e.preventDefault();
+  const c = +g.dataset.c, td = els.sheetTable.querySelector(`tbody tr > :nth-child(${c + 2})`) || g.parentElement;
+  const now = Date.now();
+  if (gripTap.c === c && now - gripTap.t < 350) { gripTap = { c: -1, t: 0 }; setColWidth(c, null); return; } // double-tap: back to automatic
+  gripTap = { c, t: now };
+  gripDrag = { g, c, x: e.clientX, w: td.getBoundingClientRect().width };
+  g.classList.add('on');
+  g.setPointerCapture(e.pointerId);
+});
+els.sheetTable.addEventListener('pointermove', (e) => {
+  if (!gripDrag) return;
+  const px = Math.round(Math.min(2000, Math.max(40, gripDrag.w + e.clientX - gripDrag.x)));
+  if (Math.abs(e.clientX - gripDrag.x) > 3) gripTap = { c: -1, t: 0 };
+  setColWidth(gripDrag.c, px);
+});
+const endGrip = () => { if (gripDrag) { gripDrag.g.classList.remove('on'); gripDrag = null; } };
+els.sheetTable.addEventListener('pointerup', endGrip);
+els.sheetTable.addEventListener('pointercancel', endGrip);
 function goToSheet(i) {
   if (!sheet || i === sheet.idx) return;
   sheet.idx = i;
@@ -2320,7 +2366,7 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 19; // keep in step with VERSION in sw.js
+const APP_VERSION = 20; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
