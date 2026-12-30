@@ -877,6 +877,7 @@ async function makeOdt(text) {
 /* ---------- Document view ---------- */
 let current = null;      // the open document
 let savedText = '';      // text as last saved, to know if there are unsaved changes
+let draftId = null;      // a new document that was kept as "Untitled" when you left the app (see visibilitychange)
 
 function showView(name) {
   els.listView.hidden = name !== 'list';
@@ -930,6 +931,9 @@ function openDoc(doc) {
 }
 function closeDoc() {
   savePos();
+  // A new document that you did not save (Discard, or emptied): its "Untitled" copy goes too.
+  const drop = current && !current.saved && draftId === current.id ? dbDel(current.id).catch(() => {}) : null;
+  draftId = null;
   if (current?.kind === 'pdf') closePdf();
   closeFind();
   closeSheet();
@@ -938,7 +942,7 @@ function closeDoc() {
   els.reader.textContent = '';
   syncWake();
   showView('list');
-  renderList();
+  if (drop) drop.then(renderList); else renderList();
 }
 function setMode(m) {
   if (current?.kind === 'sheet') {
@@ -2245,11 +2249,15 @@ els.reader.addEventListener('scroll', savePosSoon, { passive: true });
 els.pdfWrap.addEventListener('scroll', savePosSoon, { passive: true });
 els.sheetWrap.addEventListener('scroll', savePosSoon, { passive: true });
 // Also save when the app goes to the background (the phone may close it there).
-// A document that was never saved stays unsaved (it needs a name first); only its position is kept.
+// A new document that was never saved is kept as "Untitled". If you come back, Save still asks for a name.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'hidden') return;
   savePos();
   if (current?.saved && isDirty()) save();
+  else if (current && !current.saved && els.editor.value.trim()) {
+    draftId = current.id;
+    dbPut({ ...current, text: els.editor.value, updated: Date.now(), saved: true }).catch(() => {});
+  }
 });
 
 /* ---------- Text size ---------- */
@@ -2703,7 +2711,7 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 24; // keep in step with VERSION in sw.js
+const APP_VERSION = 25; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
