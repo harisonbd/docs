@@ -2307,26 +2307,28 @@ async function receiveShared() {
 }
 
 /* ---------- Share a document to another app ---------- */
-// The Android app can send every type. A browser allows only some (Chrome and Brave: .txt, .csv, .pdf, not Word or
-// Excel), so on the website only the types that the browser accepts are offered.
+// The Android app can send every type. Chrome and Brave send only a fixed list (of our types: .txt, .csv and .pdf, up to
+// 50 MB). canShare() does not know that list: it says yes to every type, and share() then fails. So the list is here.
+const WEB_SHARE = ['txt', 'csv', 'pdf'], WEB_SHARE_MAX = 50 * 1024 * 1024;
 const TEXT_TYPES = {
   txt: 'text/plain', md: 'text/markdown', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   odt: 'application/vnd.oasis.opendocument.text',
 };
 function canSend(name, type) {
   if (window.PDNative) return true;
+  if (!WEB_SHARE.includes(name.split('.').pop())) return false;
   try { return !!navigator.canShare?.({ files: [new File(['x'], name, { type })] }); } catch { return false; }
 }
 async function shareDoc(doc) {
   if (window.PDNative && !window.PDNative.beginFile) return appTooOld('Share');
-  const base = safeName(doc.name);
+  const base = safeName(doc.name).replace(/\.{2,}/g, '.').replace(/^[.\s]+|[.\s]+$/g, '') || 'document'; // browsers refuse ".." in a name
   let types = doc.kind === 'pdf' ? { pdf: 'application/pdf' } : doc.kind === 'sheet' ? { [doc.format]: SHEET_TYPES[doc.format] } : TEXT_TYPES;
   // Changed .xls: the reader can't write formulas into .xls, so it goes as .xlsx, which keeps them.
   if (doc.format === 'xls' && hasEdits(doc)) types = { xlsx: SHEET_TYPES.xlsx };
   const can = Object.keys(types).filter((f) => canSend(base + '.' + f, types[f]));
   if (!can.length) {
-    return info('This browser can’t share this file', `This browser doesn’t send ${KIND_LABEL[Object.keys(types)[0]]} files to other apps. ` +
-      (doc.kind === 'pdf' ? 'The Pocket Docs Android app can do it.' : 'Open the document and use Export, or use the Pocket Docs Android app.'));
+    const how = doc.kind === 'pdf' ? 'Use the Pocket Docs Android app for this.' : 'Use Export in the open document, or the Pocket Docs Android app.';
+    return info('Can’t share from this browser', (navigator.canShare ? `Browsers send only text, CSV and PDF files to other apps, not ${KIND_LABEL[doc.format]} files. ` : 'This browser can’t send files to other apps. ') + how);
   }
   const fmt = can.length === 1 ? can[0] : await ask({ title: 'Share as…', message: '.docx and .odt contain plain text only.', buttons: [...can.map((f) => ({ label: '.' + f, value: f })), { label: 'Cancel', value: null }] });
   if (!fmt) return;
@@ -2340,6 +2342,7 @@ async function shareDoc(doc) {
       blob = await sheetBlob(doc, wb, fmt);
     }
     const file = new File([blob], base + '.' + fmt, { type: types[fmt] });
+    if (!window.PDNative && file.size > WEB_SHARE_MAX) return info('File too large to share', 'Browsers send files up to 50 MB. The Pocket Docs Android app can send bigger ones.');
     if (window.PDNative) { if (!(await sendToApp(file, file.name, true))) toast('Couldn’t share the file'); }
     else await sendFile(file);
   } catch (err) { console.error(err); info('Couldn’t share', err?.message || String(err)); }
@@ -2351,7 +2354,10 @@ async function sendFile(file) {
     if (err?.name !== 'NotAllowedError') throw err;
     // Making the file took too long, so the browser wants a new tap.
     if (await ask({ title: 'Ready to share', message: file.name, buttons: [{ label: 'Cancel', value: false }, { label: 'Share', value: true, primary: true }] })) {
-      await navigator.share({ files: [file] }).catch((e) => { if (e?.name !== 'AbortError') throw e; });
+      await navigator.share({ files: [file] }).catch((e) => {
+        if (e?.name === 'AbortError') return;
+        throw e?.name === 'NotAllowedError' ? new Error('The browser refused to share this file.') : e;
+      });
     }
   }
 }
@@ -2641,7 +2647,7 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 22; // keep in step with VERSION in sw.js
+const APP_VERSION = 23; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
