@@ -418,7 +418,7 @@ async function docOptions(doc) {
   if (choice === 'pin') {
     doc.pinned = !doc.pinned; // the date stays: pinning is not a change of the document
     await dbPut(doc); await renderList(); toast(doc.pinned ? 'Pinned to the top' : 'Unpinned');
-  } else if (choice === 'share') await shareDoc(doc);
+  } else if (choice === 'share') await whileWorking(() => shareDoc(doc));
   else if (choice === 'rename') {
     const name = await ask({ title: 'Rename', input: doc.name, buttons: [{ label: 'Cancel', value: null }, { label: 'Rename', value: '__input__', primary: true }] });
     if (name !== null && name.trim()) { doc.name = name.trim(); doc.updated = Date.now(); await dbPut(doc); renderList(); }
@@ -429,13 +429,18 @@ async function docOptions(doc) {
 }
 
 /* ---------- Opening files from the phone ---------- */
-$('openBtn').onclick = () => els.fileInput.click();
+let picking = false; // the phone's file picker is open: an app update must not reload the page now
+let working = 0; // files being opened, received or shared: the same
+async function whileWorking(fn) { working++; try { return await fn(); } finally { working--; } }
+function pickFile(input) { picking = true; input.click(); }
+for (const input of [els.fileInput, $('restoreInput')]) for (const ev of ['change', 'cancel']) input.addEventListener(ev, () => { picking = false; });
+$('openBtn').onclick = () => pickFile(els.fileInput);
 els.fileInput.onchange = async () => {
   const file = els.fileInput.files[0];
   els.fileInput.value = '';
   if (!file) return;
   if (/^pocket-docs-backup.*\.zip$/i.test(file.name)) return restoreBackup(file);
-  const doc = await importFile(file);
+  const doc = await whileWorking(() => importFile(file));
   if (doc) { renderList(); openDoc(doc); }
 };
 // Files shared from other apps sometimes arrive without an extension, so fall back to the file type.
@@ -462,9 +467,23 @@ function csvInfo(text) {
   const sep = [',', ';', '\t'].reduce((best, ch) => (count(ch) > count(best) ? ch : best), ',');
   return { sep, eol: text.includes('\r\n') ? '\r\n' : '\n' };
 }
+// Text files are UTF-8, UTF-16 (starts with a mark) or, from older Windows programs, one byte per letter.
+// The result starts with the mark \ufeff if the file has one or if it is not UTF-8 (so a CSV export gets it, for Excel).
+function decodeText(buf) {
+  const b = new Uint8Array(buf), as = (enc) => new TextDecoder(enc, { ignoreBOM: true }).decode(b);
+  if (b[0] === 0xff && b[1] === 0xfe) return as('utf-16le');
+  if (b[0] === 0xfe && b[1] === 0xff) return as('utf-16be');
+  const text = as('utf-8');
+  const bad = (text.match(/\ufffd/g) || []).length;
+  if (!bad || (text.match(/[^\x00-\x7f\ufffd]/g) || []).length > bad) return text; // UTF-8, perhaps with one damaged letter
+  // Cyrillic text has whole words of high bytes; western text has single ones (é, ü, €).
+  let high = 0, pairs = 0;
+  for (let k = 0; k < b.length; k++) if (b[k] >= 0xc0) { high++; if (b[k + 1] >= 0xc0) pairs++; }
+  return '\ufeff' + as(pairs > high / 2 ? 'windows-1251' : 'windows-1252');
+}
 async function readCsvText(blob) {
-  const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await blob.arrayBuffer()); // keep the BOM to see it
-  return { bom: text.startsWith('﻿'), text: text.replace(/^﻿/, '') };
+  const text = decodeText(await blob.arrayBuffer());
+  return { bom: text.startsWith('\ufeff'), text: text.replace(/^\ufeff/, '') };
 }
 // Reads a stored spreadsheet document. CSV cells stay exactly as written (raw), so "007" and dates don't change.
 async function readSheetDoc(doc, opts = {}) {
@@ -534,7 +553,7 @@ async function importFile(file) {
     if (ext === 'txt' || ext === 'md' || ext === 'markdown') {
       doc.format = ext === 'txt' ? 'txt' : 'md';
       doc.kind = 'text';
-      doc.text = new TextDecoder('utf-8').decode(await file.arrayBuffer());
+      doc.text = decodeText(await file.arrayBuffer()).replace(/^\ufeff/, '');
     } else if (ext === 'docx') {
       doc.kind = 'text';
       const { text, lost } = await readDocx(file);
@@ -603,11 +622,15 @@ async function readDocx(file) {
   const body = xml.getElementsByTagNameNS(W_NS, 'body')[0];
   const lines = [];
   const SKIP = new Set(['del', 'delText', 'instrText', 'rPr', 'pPr', 'sectPr', 'fldData']);
+  // Word stores a text box twice: "Choice", and "Fallback" for old programs. Read it once.
+  const isCopy = (n) => n.localName === 'Fallback' && [...n.parentNode.children].some((c) => c.localName === 'Choice');
+  // The rows of a table or cells of a row, also those inside a form field (sdt).
+  const inside = (node, want) => [...node.children].flatMap((n) => n.localName === want ? [n] : ['sdt', 'sdtContent', 'customXml'].includes(n.localName) ? inside(n, want) : []);
 
   function runText(node) {
     let out = '';
     for (const n of node.childNodes) {
-      if (n.nodeType !== 1) continue;
+      if (n.nodeType !== 1 || isCopy(n)) continue;
       if (n.namespaceURI === W_NS) {
         const name = n.localName;
         if (SKIP.has(name)) continue;
@@ -623,14 +646,12 @@ async function readDocx(file) {
   }
   function block(node) {
     for (const n of node.childNodes) {
-      if (n.nodeType !== 1) continue;
+      if (n.nodeType !== 1 || isCopy(n)) continue;
       if (n.namespaceURI === W_NS && n.localName === 'p') lines.push(runText(n));
       else if (n.namespaceURI === W_NS && n.localName === 'tbl') {
-        for (const tr of n.childNodes) {
-          if (tr.localName !== 'tr') continue;
+        for (const tr of inside(n, 'tr')) {
           const cells = [];
-          for (const tc of tr.childNodes) {
-            if (tc.localName !== 'tc') continue;
+          for (const tc of inside(tr, 'tc')) {
             const before = lines.length;
             block(tc);
             cells.push(lines.splice(before).join(' ').trim());
@@ -896,6 +917,7 @@ function openDoc(doc) {
   } else {
     savedText = doc.saved ? doc.text : null;
     els.editor.value = doc.text || '';
+    if (doc.saved) savedText = els.editor.value; // the editor turns Windows line ends (\r\n) into \n: that is not a change
     els.editor.setSelectionRange(0, 0);
     histReset();
     setMode(doc.saved ? 'read' : 'edit');
@@ -965,7 +987,7 @@ $('doneBtn').onclick = async () => {
     if (choice === null) return;
     if (choice === 'save' && !(await save())) return;
     if (choice === 'discard') {
-      if (!current.saved) { savedText = els.editor.value; history.back(); return; } // never saved: back to the list
+      if (!current.saved) { els.editor.value = ''; history.back(); return; } // never saved: back to the list
       els.editor.value = savedText;
       histReset();
     }
@@ -1356,7 +1378,13 @@ els.sheetTable.addEventListener('click', async (e) => {
   if (t.startsWith('=')) { await info('Formulas can’t be added here', 'Type a value, like 25 or Rent.'); return; }
   let cell = null;
   if (t !== '') {
-    if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(t)) { cell = { t: 'n', v: Number(t) }; if (old?.z) cell.z = old.z; }
+    // Codes and phone numbers stay as typed (009, +316…): in a CSV, in a text cell with digits, or in a cell that had no number.
+    const asText = doc.format === 'csv' || old?.z === '@' || (old?.t === 's' && /^[-+(\d][\d\s().,/-]*%?$/.test(old.v)) || (old?.t !== 'n' && /^(\+|0\d)/.test(t));
+    if (!asText && old?.t !== 's' && /^[-+]?\d[\d.,]*%?$/.test(t) && /[,%]/.test(t)) {
+      await info('Not saved', 'Type numbers with a dot and without % or thousands signs: 12.5, or 0.15 for 15%.');
+      return;
+    }
+    if (!asText && /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(t)) { cell = { t: 'n', v: Number(t) }; if (old?.z) cell.z = old.z; }
     else cell = { t: 's', v };
   }
   if (cell) ws[addr] = { ...cell }; else delete ws[addr];
@@ -1399,8 +1427,10 @@ async function sheetBlob(doc, wb, fmt) {
   if (fmt === 'csv') {
     // Same separator, line endings and BOM as the original file.
     const { bom, text } = await readCsvText(doc.data);
-    const { sep, eol } = csvInfo(text);
-    out = (bom ? '﻿' : '') + XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]], { FS: sep, RS: eol }) + (/\r?\n$/.test(text) ? eol : '');
+    const { sep, eol } = csvInfo(text), ws = wb.Sheets[wb.SheetNames[0]];
+    // With \r\n row ends the reader forgets the quotes around a cell that has only \n in it, so then quote all cells.
+    const breaks = eol === '\r\n' && Object.values(ws).some((c) => typeof c?.v === 'string' && c.v.includes('\n'));
+    out = (bom ? '﻿' : '') + XLSX.utils.sheet_to_csv(ws, { FS: sep, RS: eol, forceQuotes: breaks }) + (/\r?\n$/.test(text) ? eol : '');
   } else out = XLSX.write(wb, { bookType: fmt, type: 'array', compression: true });
   return new Blob([out], { type: SHEET_TYPES[fmt] + (fmt === 'csv' ? ';charset=utf-8' : '') });
 }
@@ -1541,8 +1571,10 @@ function onIntersect(entries) {
   for (const en of entries) {
     const p = pdfPages[en.target.dataset.num - 1];
     if (!p) continue;
-    if (en.isIntersecting) drawPage(p);
-    else if (p.canvas) { p.task?.cancel(); p.task = null; p.canvas.width = p.canvas.height = 0; p.canvas.remove(); p.canvas = null; p.drawnAt = 0; }
+    p.near = en.isIntersecting;
+    if (p.near) { drawPage(p); continue; }
+    p.task?.cancel(); p.task = null; // also when it is still being drawn
+    if (p.canvas) { p.canvas.width = p.canvas.height = 0; p.canvas.remove(); p.canvas = null; p.drawnAt = 0; }
   }
 }
 async function drawPage(p) {
@@ -1551,7 +1583,7 @@ async function drawPage(p) {
   const token = pdfToken;
   try {
     p.page ??= await pdfDoc.getPage(p.num);
-    if (token !== pdfToken) return;
+    if (token !== pdfToken || !p.near) return;
     const vp = p.page.getViewport({ scale: s });
     let out = window.devicePixelRatio || 1;
     const px = vp.width * vp.height * out * out;
@@ -2276,7 +2308,7 @@ const askAdd = (name) => ask({ title: 'Add ' + name + '?', message: 'This was sh
 async function addSharedText({ title = '', text = '', url = '' }) {
   const body = [text, url && !text.includes(url) ? url : ''].filter(Boolean).join('\n');
   if (!body.trim()) return null;
-  const textName = (title || body.split('\n')[0]).slice(0, 60).trim() || 'Shared text';
+  const textName = [...(title || body.split('\n')[0])].slice(0, 60).join('').trim() || 'Shared text';
   if (!(await askAdd(textName))) return null;
   const now = Date.now();
   const doc = { id: newId(), name: textName, kind: 'text', format: 'txt', text: body, created: now, updated: now, saved: true };
@@ -2383,6 +2415,8 @@ function zipBytes(...fields) {
   for (const [x, n] of fields) { if (n === 4) v.setUint32(at, x, true); else v.setUint16(at, x, true); at += n; }
   return v;
 }
+// A name that was cut in the middle of an emoji holds half a character; the ZIP can only store it as "\ufffd".
+const asStored = (name) => new TextDecoder().decode(new TextEncoder().encode(name));
 async function makeZip(files) {
   const parts = [], list = [];
   let at = 0, listSize = 0;
@@ -2415,7 +2449,7 @@ async function readZip(file) {
     p += 46 + n + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
   }
   return async (name) => {
-    const f = found.get(name);
+    const f = found.get(asStored(name));
     if (!f || f.method !== 0 || f.at + 30 + f.size > file.size) throw bad();
     const h = await bytes(f.at, f.at + 30), start = f.at + 30 + h.getUint16(26, true) + h.getUint16(28, true);
     const buf = await file.slice(start, start + f.size).arrayBuffer();
@@ -2440,7 +2474,7 @@ async function makeBackup() {
 // A backup is a file from outside, so take over only what a document can have.
 function cleanDoc(m) {
   const kinds = { text: ['txt', 'md', 'docx', 'odt', 'epub'], pdf: ['pdf'], sheet: Object.keys(SHEET_TYPES) };
-  if (!m || typeof m.id !== 'string' || !/^[\w-]{1,80}$/.test(m.id) || !Object.hasOwn(kinds, m.kind) || !kinds[m.kind].includes(m.format)) return null;
+  if (!m || typeof m.id !== 'string' || !/^[\w-]{1,400}$/.test(m.id) || !Object.hasOwn(kinds, m.kind) || !kinds[m.kind].includes(m.format)) return null;
   if (typeof m.file !== 'string' || !Number.isFinite(m.created) || !Number.isFinite(m.updated)) return null;
   const doc = { id: m.id, name: String(m.name || 'Untitled').slice(0, 300), kind: m.kind, format: m.format, created: m.created, updated: m.updated, saved: true };
   if (typeof m.hash === 'string') doc.hash = m.hash;
@@ -2455,17 +2489,27 @@ function cleanDoc(m) {
   }
   return doc;
 }
-// Bookmarks, reading place and column widths: only where this phone has none for that document.
-function restoreLocal(id, local) {
-  const { pos, bm, cw } = local || {};
-  const put = (key, val) => { if (load(key(id)) === null) store(key(id), JSON.stringify(val)); };
-  if (pos && typeof pos === 'object') put(posKey, pos);
-  if (Array.isArray(bm)) { const l = bm.filter((b) => typeof b?.name === 'string' && b.pos && typeof b.pos === 'object'); if (l.length) put(bmKey, l); }
-  if (cw && typeof cw === 'object') {
-    const w = Object.entries(cw).map(([s, cols]) => [s, Object.fromEntries(Object.entries(cols || {}).filter(([c, px]) => /^\d+$/.test(c) && Number.isFinite(px)))]);
-    if (w.length) put(cwKey, Object.fromEntries(w));
+// What a backup adds to a document's bookmarks, column widths and reading place, as [key, text] for store().
+// Bookmarks are put together; widths only for sheets that have none here; the place only for a document that is new here.
+function localToAdd(id, local, isNew) {
+  const { pos, bm, cw } = local || {}, out = [];
+  if (isNew && pos && typeof pos === 'object' && load(posKey(id)) === null) out.push([posKey(id), JSON.stringify(pos)]);
+  if (Array.isArray(bm)) {
+    const have = loadBookmarks(id), key = (x) => JSON.stringify([x.name, x.pos]), known = new Set(have.map(key));
+    const more = bm.filter((x) => typeof x?.name === 'string' && x.pos && typeof x.pos === 'object' && !known.has(key(x)));
+    if (more.length) out.push([bmKey(id), JSON.stringify([...have, ...more])]);
   }
+  if (cw && typeof cw === 'object') {
+    const have = loadColWidths(id);
+    const w = Object.entries(cw).filter(([s]) => !Object.hasOwn(have, s))
+      .map(([s, cols]) => [s, Object.fromEntries(Object.entries(cols || {}).filter(([c, px]) => /^\d+$/.test(c) && Number.isFinite(px)))])
+      .filter(([, cols]) => Object.keys(cols).length);
+    if (w.length) out.push([cwKey(id), JSON.stringify({ ...Object.fromEntries(w), ...have })]);
+  }
+  return out;
 }
+// Still exactly the file it came from, so the same fingerprint means the same contents.
+const untouched = (d) => !!d.hash && (d.kind === 'pdf' || (d.kind === 'sheet' ? !hasEdits(d) : d.created === d.updated));
 const plural = (n) => n + (n === 1 ? ' document' : ' documents');
 let backupBusy = false;
 $('backupBtn').onclick = async () => {
@@ -2476,7 +2520,7 @@ $('backupBtn').onclick = async () => {
     message: `“Back up” saves ${plural(n)} with bookmarks and changes in one file, in your phone’s Downloads folder. Keep a copy somewhere else too. Anyone who has the file can read it.\n\nLast backup on this phone: ` + (last ? fmtDate(last) : 'none yet') + '.',
     buttons: [{ label: 'Restore', value: 'restore' }, { label: 'Cancel', value: null }, ...(n ? [{ label: 'Back up', value: 'backup', primary: true }] : [])],
   });
-  if (choice === 'restore') { $('restoreInput').click(); return; }
+  if (choice === 'restore') { pickFile($('restoreInput')); return; }
   if (choice !== 'backup') return;
   backupBusy = true;
   toast('Making the backup…');
@@ -2485,7 +2529,8 @@ $('backupBtn').onclick = async () => {
     const name = `pocket-docs-backup-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.zip`;
     if (await download(await makeBackup(), name)) {
       store('lastBackup', String(Date.now()));
-      toast('Backup saved: ' + plural(n));
+      // A web page can't see if the download worked; the Android app can.
+      toast(window.PDNative ? 'Backup saved: ' + plural(n) : 'Backup sent to Downloads. Check that it is there.');
     }
   } catch (err) { console.error(err); await info('Backup failed', err?.message || String(err)); }
   finally { backupBusy = false; }
@@ -2504,29 +2549,39 @@ async function restoreBackup(file) {
     const b = JSON.parse(new TextDecoder().decode(await get('backup.json')));
     if (b?.app !== 'pocket-docs' || !Array.isArray(b.docs)) throw new Error('This is not a Pocket Docs backup.');
     if (b.backup !== 1) throw new Error('This backup comes from a newer Pocket Docs. Update the app first.');
-    const here = new Map((await dbAll()).map((d) => [d.id, d]));
-    const todo = [];
-    let same = 0, copies = 0, broken = 0;
+    const here = new Map(), files = new Map(); // id -> what is here; fingerprint -> id
+    const brief = ({ updated, name, pinned }) => ({ updated, name, pinned: !!pinned });
+    for (const d of await dbAll()) { here.set(d.id, brief(d)); if (untouched(d)) files.set(d.hash, d.id); }
+    const todo = [], locals = [];
+    let same = 0, copies = 0, broken = 0, kept = 0;
     for (const m of b.docs) {
       const doc = cleanDoc(m);
       if (!doc) { broken++; continue; }
-      const mine = here.get(doc.id);
-      if (mine && mine.updated !== doc.updated) { // changed here or in the backup: add the backup's one next to it
-        doc.id += '-' + doc.updated.toString(36);
-        doc.name += ' (from backup)';
-        if (!here.has(doc.id)) copies++;
+      let copy = false;
+      while (here.has(doc.id) && here.get(doc.id).updated !== doc.updated) { doc.id += '-' + doc.updated.toString(36); copy = true; } // changed here or in the backup
+      const twin = here.has(doc.id) ? doc.id : !copy && untouched(doc) && files.get(doc.hash); // the same file, added by hand
+      if (twin) {
+        same++;
+        const mine = here.get(twin);
+        if (!copy && (mine.name !== doc.name || mine.pinned !== !!doc.pinned)) kept++; // a restored copy has its own name
+        if (localToAdd(twin, m.local, false).length) locals.push([twin, m.local]);
+        continue;
       }
-      if (here.has(doc.id)) { same++; restoreLocal(doc.id, m.local); } else todo.push([doc, m]);
+      if (copy) { copies++; if (!doc.name.endsWith(' (from backup)')) doc.name += ' (from backup)'; } // add the backup's one next to it
+      here.set(doc.id, brief(doc));
+      todo.push([doc, m]);
     }
     const about = `Backup from ${fmtDate(+b.created || 0)} with ${plural(b.docs.length)}.\n\n`;
-    const skipped = broken ? `\n${plural(broken)} can’t be read and will be left out.` : '';
-    if (!todo.length) { await renderList(); await info('Nothing to restore', about + (same ? 'Everything in it is already here.' : 'It has no documents that can be restored.') + skipped); return; }
+    const keeps = kept ? `\n${plural(kept)} already here with another name or pin: this phone’s name and pin stay.` : '';
+    const skipped = keeps + (broken ? `\n${plural(broken)} can’t be read and will be left out.` : '');
+    if (!todo.length && !locals.length) { await renderList(); await info('Nothing to restore', about + (same ? 'Everything in it is already here.' : 'It has no documents that can be restored.') + skipped); return; }
     const ok = await ask({
-      title: 'Restore ' + plural(todo.length) + '?',
-      message: about + `New here: ${todo.length - copies}\nDifferent here: ${copies}${copies ? ' (added with “from backup” in the name)' : ''}\nAlready here: ${same}${skipped}\n\nNothing on this phone is changed or deleted.`,
+      title: todo.length ? 'Restore ' + plural(todo.length) + '?' : 'Restore bookmarks?',
+      message: about + `New here: ${todo.length - copies}\nDifferent here: ${copies}${copies ? ' (added with “from backup” in the name)' : ''}\nAlready here: ${same}${locals.length ? ` (bookmarks or column widths are added to ${locals.length})` : ''}${skipped}\n\nNo document on this phone is changed or deleted.`,
       buttons: [{ label: 'Cancel', value: false }, { label: 'Restore', value: true, primary: true }],
     });
     if (!ok) return;
+    for (const [id, local] of locals) for (const [key, val] of localToAdd(id, local, false)) store(key, val);
     let damaged = 0;
     for (const [doc, m] of todo) {
       toast(`Restoring ${added + damaged + 1} of ${todo.length}…`);
@@ -2535,13 +2590,14 @@ async function restoreBackup(file) {
       if (doc.kind === 'text') doc.text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
       else doc.data = new Blob([buf], { type: doc.kind === 'pdf' ? 'application/pdf' : SHEET_TYPES[doc.format] });
       await dbPut(doc);
-      restoreLocal(doc.id, m.local);
+      delete doc.data; delete doc.text; // stored: free the memory
+      for (const [key, val] of localToAdd(doc.id, m.local, true)) store(key, val);
       added++;
     }
     askPersist();
     await renderList();
     if (damaged) await info('Restored ' + plural(added), 'Could not be restored, because the backup file is damaged there: ' + plural(damaged) + '.');
-    else toast('Restored ' + plural(added));
+    else toast(added ? 'Restored ' + plural(added) : 'Bookmarks restored');
   } catch (err) {
     console.error(err);
     await renderList();
@@ -2647,19 +2703,19 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 23; // keep in step with VERSION in sw.js
+const APP_VERSION = 24; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
 renderList().catch(storageFailed);
-receiveShared().catch(() => toast('Storage unavailable'));
+whileWorking(receiveShared).catch(() => toast('Storage unavailable'));
 window.pdIncoming().catch(() => toast('Storage unavailable'));
 if ('serviceWorker' in navigator) {
   // When an update of the app arrives, reload — but only on the document list, so nothing unsaved is lost.
   const hadWorker = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (!hadWorker) return;
-    if (!current) location.reload();
+    if (!current && !backupBusy && !picking && !working && !incomingBusy && !dlg.open) location.reload();
     else toast('App updated — it will refresh next time you open it');
   });
   navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Offline setup failed', e));
