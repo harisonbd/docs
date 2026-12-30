@@ -18,6 +18,8 @@
     --line: #dcdcd8; --accent: #2f5bd3; --accent-text: #ffffff;
     --danger: #c0352b; --notice-bg: #fff4d6; --notice-text: #5a4300;
     --page-shadow: 0 1px 4px rgba(0,0,0,.18);
+    /* v21 look: round corners and a soft shadow, no outlines */
+    --round: 22px; --soft: 0 1px 2px rgba(0,0,0,.07), 0 3px 10px rgba(0,0,0,.06);
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -25,6 +27,7 @@
       --line: #3a3a3e; --accent: #7d9cff; --accent-text: #0e1530;
       --danger: #ff7b70; --notice-bg: #3a3218; --notice-text: #f3dfa2;
       --page-shadow: 0 1px 4px rgba(0,0,0,.6);
+      --soft: 0 1px 2px rgba(0,0,0,.5), 0 3px 10px rgba(0,0,0,.3);
     }
   }
   * { box-sizing: border-box; }
@@ -38,9 +41,10 @@
   .view[hidden] { display: none; }
   button {
     font: inherit; color: var(--text); background: var(--surface);
-    border: 1px solid var(--line); border-radius: 12px;
+    border: 1px solid transparent; border-radius: var(--round);
     min-height: 52px; min-width: 52px; padding: 0 16px; cursor: pointer;
   }
+  .bar button, .actions button, .tools button, #findBar button { box-shadow: var(--soft); }
   button:active { filter: brightness(.92); }
   button:disabled { opacity: .4; }
   button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
@@ -49,7 +53,7 @@
   .bar {
     display: flex; align-items: center; gap: 10px;
     padding: 10px 14px; padding-top: max(10px, env(safe-area-inset-top));
-    border-bottom: 1px solid var(--line); background: var(--bg);
+    border-bottom: 1px solid transparent; background: var(--bg);
   }
   .bar h1 { font-size: 26px; margin: 6px 2px; }
   .bar .title { flex: 1; min-width: 0; }
@@ -62,25 +66,28 @@
   .actions button { flex: 1; min-height: 60px; font-size: 19px; }
 
   #docList { list-style: none; margin: 0; padding: 0 14px 24px; overflow-y: auto; flex: 1; }
-  #docList li { display: flex; gap: 8px; margin-bottom: 10px; }
+  /* Each document is one card; the name and the ⋯ are two buttons inside it */
+  #docList li { display: flex; margin-bottom: 6px; border: 1px solid transparent; border-radius: var(--round); background: var(--surface); box-shadow: var(--soft); }
+  #docList button { background: none; }
+  #docList button:active { background: var(--bg); }
   #docList .open {
     flex: 1; min-width: 0; text-align: left; padding: 10px 16px; min-height: 64px;
   }
   /* Up to 2 lines, so names that differ only at the end can be told apart */
   #docList .open b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
   #docList .open small { color: var(--muted); font-size: 15px; }
-  #docList .more { font-size: 24px; line-height: 1; padding: 0; width: 56px; }
+  #docList .more { font-size: 24px; line-height: 1; padding: 0; width: 56px; color: var(--muted); }
   #emptyMsg { color: var(--muted); text-align: center; padding: 30px 20px; }
   /* Search all documents (on the list screen) */
   #searchBox { padding: 0 14px 10px; }
   #searchAll {
     width: 100%; box-sizing: border-box; font: inherit; font-size: 17px; height: 48px; padding: 0 12px;
-    border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text);
+    border: 1px solid transparent; border-radius: var(--round); background: var(--surface); color: var(--text); box-shadow: var(--soft);
   }
   #searchStatus { color: var(--muted); font-size: 15px; margin: 0; padding: 0 16px 8px; }
   #searchStatus[hidden], #searchResults[hidden] { display: none; }
   #searchResults { list-style: none; margin: 0; padding: 0 14px 24px; overflow-y: auto; flex: 1; }
-  #searchResults li { margin-bottom: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; }
+  #searchResults li { margin-bottom: 6px; border: 1px solid transparent; border-radius: var(--round); background: var(--surface); box-shadow: var(--soft); overflow: hidden; }
   #searchResults button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; background: none; }
   #searchResults .open { padding: 10px 16px; min-height: 56px; }
   #searchResults .open b { display: block; font-weight: 600; overflow-wrap: anywhere; }
@@ -118,12 +125,12 @@
 
   #findBar {
     display: flex; gap: 6px; align-items: center; padding: 8px 10px;
-    border-bottom: 1px solid var(--line); background: var(--bg);
+    border-bottom: 1px solid transparent; background: var(--bg);
   }
   #findBar[hidden] { display: none; }
   #findInput {
     flex: 1; min-width: 0; font: inherit; font-size: 17px; height: 48px; padding: 0 12px;
-    border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--text);
+    border: 1px solid transparent; border-radius: var(--round); background: var(--surface); color: var(--text);
   }
   #findCount { min-width: 52px; text-align: center; color: var(--muted); font-size: 15px; }
   #findBar button { min-width: 48px; min-height: 48px; padding: 0; }
@@ -163,30 +170,31 @@
   .tools {
     display: flex; gap: 8px; padding: 8px 10px;
     padding-bottom: max(8px, env(safe-area-inset-bottom));
-    border-top: 1px solid var(--line); background: var(--bg);
+    border-top: 1px solid transparent; background: var(--bg);
   }
   .tools[hidden] { display: none; }
   .tools button { flex: 1; padding: 0 6px; font-size: 17px; }
   .tools button.icon { flex: 0 0 54px; font-size: 22px; }
   .tools button.size { flex: 0 0 58px; font-size: 18px; font-weight: 600; }
   /* Page (PDF) or screen (text) number in the top bar; looks like plain text, tap to go to a page */
-  #pageLabel { background: none; border-color: transparent; color: var(--muted); font-size: 15px; padding: 0 4px; min-width: 0; white-space: nowrap; }
+  #pageLabel { background: none; box-shadow: none; color: var(--muted); font-size: 15px; padding: 0 4px; min-width: 0; white-space: nowrap; }
   #pageLabel:empty { display: none; }
   /* Spreadsheets: the sheet number is a pill with an arrow, so it looks like something to tap */
-  #pageLabel.pill { border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text); padding: 0 12px; height: 40px; align-self: center; }
+  #pageLabel.pill { box-shadow: var(--soft); border-radius: 999px; background: var(--surface); color: var(--text); padding: 0 12px; height: 40px; align-self: center; }
   #pageLabel.pill::after { content: ''; display: inline-block; margin-left: 6px; vertical-align: 2px; border: 5px solid transparent; border-top-color: currentColor; border-bottom: 0; }
 
   dialog {
-    border: 1px solid var(--line); border-radius: 16px; padding: 20px;
+    border: 1px solid transparent; border-radius: calc(var(--round) + 6px); padding: 20px;
     background: var(--surface); color: var(--text);
     width: min(92vw, 420px);
   }
+  dialog button:not(.primary) { background: var(--bg); }
   dialog::backdrop { background: rgba(0,0,0,.45); }
   dialog h3 { margin: 0 0 8px; font-size: 21px; }
   dialog p { margin: 0 0 14px; color: var(--muted); font-size: 16px; white-space: pre-line; }
   dialog input {
     width: 100%; font: inherit; padding: 12px; margin-bottom: 16px;
-    border: 1px solid var(--line); border-radius: 10px;
+    border: 1px solid var(--line); border-radius: var(--round);
     background: var(--bg); color: var(--text);
   }
   dialog .btns { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
@@ -2366,7 +2374,7 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 20; // keep in step with VERSION in sw.js
+const APP_VERSION = 21; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };
