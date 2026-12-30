@@ -55,7 +55,7 @@
     padding: 10px 14px; padding-top: max(10px, env(safe-area-inset-top));
     border-bottom: 1px solid transparent; background: var(--bg);
   }
-  .bar h1 { font-size: 26px; margin: 6px 2px; }
+  .bar h1 { flex: 1; font-size: 26px; margin: 6px 2px; }
   .bar .title { flex: 1; min-width: 0; }
   /* Back is an arrow only (like Sun Launcher), a square button, so the title gets more room */
   #backBtn { padding: 0; display: grid; place-items: center; }
@@ -76,6 +76,7 @@
   /* Up to 2 lines, so names that differ only at the end can be told apart */
   #docList .open b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 600; }
   #docList .open small { color: var(--muted); font-size: 15px; }
+  #docList .pin { color: var(--accent); font-weight: 600; }
   #docList .more { font-size: 24px; line-height: 1; padding: 0; width: 56px; color: var(--muted); }
   #emptyMsg { color: var(--muted); text-align: center; padding: 30px 20px; }
   /* Search all documents (on the list screen) */
@@ -221,7 +222,8 @@
 
 <!-- Document list -->
 <section id="listView" class="view">
-  <header class="bar"><h1>Documents</h1></header>
+  <header class="bar"><h1>Documents</h1><button id="backupBtn">Backup</button></header>
+  <input type="file" id="restoreInput" hidden>
   <div class="actions">
     <button id="newBtn" class="primary">New</button>
     <button id="openBtn">Open file</button>
@@ -380,7 +382,8 @@ const KIND_LABEL = { txt: 'Text', md: 'Markdown', docx: 'Word', odt: 'ODT', pdf:
 
 /* ---------- Document list ---------- */
 async function renderList() {
-  const docs = (await dbAll()).sort((a, b) => b.updated - a.updated);
+  // Pinned documents first, then the newest change first.
+  const docs = (await dbAll()).sort((a, b) => !!b.pinned - !!a.pinned || b.updated - a.updated);
   els.docList.replaceChildren();
   els.emptyMsg.hidden = docs.length > 0;
   for (const doc of docs) {
@@ -390,6 +393,7 @@ async function renderList() {
     const b = document.createElement('b'); b.textContent = doc.name;
     const nb = loadBookmarks(doc.id).length;
     const s = document.createElement('small'); s.textContent = `${KIND_LABEL[doc.format] || 'Text'} · ${fmtDate(doc.updated)}` + (nb ? ` · ${nb} bookmark${nb > 1 ? 's' : ''}` : '');
+    if (doc.pinned) { const p = document.createElement('span'); p.className = 'pin'; p.textContent = 'Pinned'; s.prepend(p, ' · '); }
     open.append(b, s);
     open.onclick = () => openDoc(doc);
     const more = document.createElement('button');
@@ -404,12 +408,18 @@ async function docOptions(doc) {
   const choice = await ask({
     title: doc.name,
     buttons: [
+      { label: doc.pinned ? 'Unpin' : 'Pin to top', value: 'pin' },
+      { label: 'Share', value: 'share' },
       { label: 'Rename', value: 'rename' },
       { label: 'Delete', value: 'delete', danger: true },
       { label: 'Cancel', value: null },
     ],
   });
-  if (choice === 'rename') {
+  if (choice === 'pin') {
+    doc.pinned = !doc.pinned; // the date stays: pinning is not a change of the document
+    await dbPut(doc); await renderList(); toast(doc.pinned ? 'Pinned to the top' : 'Unpinned');
+  } else if (choice === 'share') await shareDoc(doc);
+  else if (choice === 'rename') {
     const name = await ask({ title: 'Rename', input: doc.name, buttons: [{ label: 'Cancel', value: null }, { label: 'Rename', value: '__input__', primary: true }] });
     if (name !== null && name.trim()) { doc.name = name.trim(); doc.updated = Date.now(); await dbPut(doc); renderList(); }
   } else if (choice === 'delete') {
@@ -424,6 +434,7 @@ els.fileInput.onchange = async () => {
   const file = els.fileInput.files[0];
   els.fileInput.value = '';
   if (!file) return;
+  if (/^pocket-docs-backup.*\.zip$/i.test(file.name)) return restoreBackup(file);
   const doc = await importFile(file);
   if (doc) { renderList(); openDoc(doc); }
 };
@@ -1009,12 +1020,13 @@ function safeName(name) {
   return (name.replace(/\.(txt|md|markdown|docx|odt|pdf|xlsx|xls|ods|csv|epub)$/i, '').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'document');
 }
 function download(blob, filename) {
-  if (window.PDNative) { saveInApp(blob, filename); return; } // Android app: a WebView can't download (see "Android app")
+  if (window.PDNative) return saveInApp(blob, filename); // Android app: a WebView can't download (see "Android app")
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = filename;
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 20000);
+  return true;
 }
 $('exportBtn').onclick = $('exportBtn2').onclick = async () => {
   if (!current) return;
@@ -1377,16 +1389,20 @@ async function exportSheet() {
   if (!fmt || !sheet) return;
   const name = safeName(current.name) + '.' + fmt;
   try {
-    let out;
-    if (fmt === 'csv') {
-      // Same separator, line endings and BOM as the original file.
-      const { bom, text } = await readCsvText(current.data);
-      const { sep, eol } = csvInfo(text);
-      out = (bom ? '﻿' : '') + XLSX.utils.sheet_to_csv(sheet.wb.Sheets[sheet.wb.SheetNames[0]], { FS: sep, RS: eol }) + (/\r?\n$/.test(text) ? eol : '');
-    } else out = XLSX.write(sheet.wb, { bookType: fmt, type: 'array', compression: true });
-    download(new Blob([out], { type: SHEET_TYPES[fmt] + (fmt === 'csv' ? ';charset=utf-8' : '') }), name);
+    download(await sheetBlob(current, sheet.wb, fmt), name);
     toast('Exported ' + name);
   } catch (err) { console.error(err); info('Export failed', err?.message || String(err)); }
+}
+// The file for Export and Share: the workbook (with your changes in it) as .xlsx, .xls, .ods or .csv.
+async function sheetBlob(doc, wb, fmt) {
+  let out;
+  if (fmt === 'csv') {
+    // Same separator, line endings and BOM as the original file.
+    const { bom, text } = await readCsvText(doc.data);
+    const { sep, eol } = csvInfo(text);
+    out = (bom ? '﻿' : '') + XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]], { FS: sep, RS: eol }) + (/\r?\n$/.test(text) ? eol : '');
+  } else out = XLSX.write(wb, { bookType: fmt, type: 'array', compression: true });
+  return new Blob([out], { type: SHEET_TYPES[fmt] + (fmt === 'csv' ? ';charset=utf-8' : '') });
 }
 
 /* ---------- Undo / redo ---------- */
@@ -2290,6 +2306,243 @@ async function receiveShared() {
   if (last) openDoc(last);
 }
 
+/* ---------- Share a document to another app ---------- */
+// The Android app can send every type. A browser allows only some (Chrome and Brave: .txt, .csv, .pdf, not Word or
+// Excel), so on the website only the types that the browser accepts are offered.
+const TEXT_TYPES = {
+  txt: 'text/plain', md: 'text/markdown', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  odt: 'application/vnd.oasis.opendocument.text',
+};
+function canSend(name, type) {
+  if (window.PDNative) return true;
+  try { return !!navigator.canShare?.({ files: [new File(['x'], name, { type })] }); } catch { return false; }
+}
+async function shareDoc(doc) {
+  if (window.PDNative && !window.PDNative.beginFile) return appTooOld('Share');
+  const base = safeName(doc.name);
+  let types = doc.kind === 'pdf' ? { pdf: 'application/pdf' } : doc.kind === 'sheet' ? { [doc.format]: SHEET_TYPES[doc.format] } : TEXT_TYPES;
+  // Changed .xls: the reader can't write formulas into .xls, so it goes as .xlsx, which keeps them.
+  if (doc.format === 'xls' && hasEdits(doc)) types = { xlsx: SHEET_TYPES.xlsx };
+  const can = Object.keys(types).filter((f) => canSend(base + '.' + f, types[f]));
+  if (!can.length) {
+    return info('This browser can’t share this file', `This browser doesn’t send ${KIND_LABEL[Object.keys(types)[0]]} files to other apps. ` +
+      (doc.kind === 'pdf' ? 'The Pocket Docs Android app can do it.' : 'Open the document and use Export, or use the Pocket Docs Android app.'));
+  }
+  const fmt = can.length === 1 ? can[0] : await ask({ title: 'Share as…', message: '.docx and .odt contain plain text only.', buttons: [...can.map((f) => ({ label: '.' + f, value: f })), { label: 'Cancel', value: null }] });
+  if (!fmt) return;
+  try {
+    let blob = doc.data;
+    if (doc.kind === 'text') blob = fmt === 'docx' ? await makeDocx(doc.text) : fmt === 'odt' ? await makeOdt(doc.text) : new Blob([doc.text]);
+    else if (doc.kind === 'sheet' && hasEdits(doc)) {
+      const wb = await readSheetDoc(doc, { cellFormula: true, cellNF: true });
+      putEdits(wb, doc.edits);
+      recalcWorkbook(wb);
+      blob = await sheetBlob(doc, wb, fmt);
+    }
+    const file = new File([blob], base + '.' + fmt, { type: types[fmt] });
+    if (window.PDNative) { if (!(await sendToApp(file, file.name, true))) toast('Couldn’t share the file'); }
+    else await sendFile(file);
+  } catch (err) { console.error(err); info('Couldn’t share', err?.message || String(err)); }
+}
+async function sendFile(file) {
+  try { await navigator.share({ files: [file] }); }
+  catch (err) {
+    if (err?.name === 'AbortError') return; // you closed the Share menu
+    if (err?.name !== 'NotAllowedError') throw err;
+    // Making the file took too long, so the browser wants a new tap.
+    if (await ask({ title: 'Ready to share', message: file.name, buttons: [{ label: 'Cancel', value: false }, { label: 'Share', value: true, primary: true }] })) {
+      await navigator.share({ files: [file] }).catch((e) => { if (e?.name !== 'AbortError') throw e; });
+    }
+  }
+}
+
+/* ---------- Backup and restore ---------- */
+// The backup is a normal .zip without compression, put together from pieces, so many big PDFs do not fill the memory:
+//   backup.json = names, dates, pins, bookmarks, reading places, column widths and changed spreadsheet cells
+//   files/      = every document (text as .txt or .md, PDFs and spreadsheets as they were added)
+// Restore only adds. A document that is already here is never changed or deleted.
+const CRC_TABLE = Uint32Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n; });
+async function crc32(blob) {
+  let c = -1;
+  for (let at = 0; at < blob.size; at += APP_CHUNK) {
+    const b = new Uint8Array(await blob.slice(at, at + APP_CHUNK).arrayBuffer());
+    for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8);
+  }
+  return ~c >>> 0;
+}
+// Little-endian numbers for the ZIP headers: [value, bytes], …
+function zipBytes(...fields) {
+  const v = new DataView(new ArrayBuffer(fields.reduce((n, f) => n + f[1], 0)));
+  let at = 0;
+  for (const [x, n] of fields) { if (n === 4) v.setUint32(at, x, true); else v.setUint16(at, x, true); at += n; }
+  return v;
+}
+async function makeZip(files) {
+  const parts = [], list = [];
+  let at = 0, listSize = 0;
+  for (const { name, blob } of files) {
+    const nm = new TextEncoder().encode(name), crc = await crc32(blob);
+    // version 2.0, names in UTF-8, stored without compression, date 1 Jan 1980
+    const common = [[20, 2], [0x800, 2], [0, 2], [0, 2], [0x21, 2], [crc, 4], [blob.size, 4], [blob.size, 4], [nm.length, 2], [0, 2]];
+    parts.push(zipBytes([0x04034b50, 4], ...common), nm, blob);
+    list.push(zipBytes([0x02014b50, 4], [20, 2], ...common, [0, 2], [0, 2], [0, 2], [0, 4], [at, 4]), nm);
+    at += 30 + nm.length + blob.size; listSize += 46 + nm.length;
+    if (at > 0xfffffff0 - listSize || files.length > 65000) throw new Error('Your documents are too big for one backup file (4 GB is the limit).');
+  }
+  return new Blob([...parts, ...list, zipBytes([0x06054b50, 4], [0, 2], [0, 2], [files.length, 2], [files.length, 2], [listSize, 4], [at, 4], [0, 2])], { type: 'application/zip' });
+}
+// Reads the list of files in a backup. get(name) reads one file and checks that it is not damaged.
+async function readZip(file) {
+  const bytes = async (from, to) => new DataView(await file.slice(from, to).arrayBuffer());
+  const bad = () => new Error('This file is damaged, or it is not a Pocket Docs backup.');
+  const tailAt = Math.max(0, file.size - 65557), tail = await bytes(tailAt, file.size);
+  let e = tail.byteLength - 22;
+  while (e >= 0 && tail.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw bad();
+  const size = tail.getUint32(e + 12, true), from = tail.getUint32(e + 16, true);
+  if (from + size > file.size) throw bad();
+  const v = await bytes(from, from + size), found = new Map();
+  for (let p = 0; p + 46 <= v.byteLength && v.getUint32(p, true) === 0x02014b50;) {
+    const n = v.getUint16(p + 28, true);
+    if (p + 46 + n > v.byteLength) throw bad();
+    found.set(new TextDecoder().decode(new Uint8Array(v.buffer, p + 46, n)), { method: v.getUint16(p + 10, true), crc: v.getUint32(p + 16, true), size: v.getUint32(p + 24, true), at: v.getUint32(p + 42, true) });
+    p += 46 + n + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+  }
+  return async (name) => {
+    const f = found.get(name);
+    if (!f || f.method !== 0 || f.at + 30 + f.size > file.size) throw bad();
+    const h = await bytes(f.at, f.at + 30), start = f.at + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+    const buf = await file.slice(start, start + f.size).arrayBuffer();
+    if (buf.byteLength !== f.size || (await crc32(new Blob([buf]))) !== f.crc) throw bad();
+    return buf;
+  };
+}
+const LOCAL_KEYS = { pos: posKey, bm: bmKey, cw: cwKey };
+async function makeBackup() {
+  const files = [], docs = [];
+  for (const { data, text, ...meta } of await dbAll()) {
+    const ext = meta.kind === 'text' ? (meta.format === 'md' ? 'md' : 'txt') : meta.format;
+    meta.file = `files/${String(docs.length + 1).padStart(3, '0')} ${safeName(meta.name)}.${ext}`;
+    meta.local = {};
+    for (const [k, key] of Object.entries(LOCAL_KEYS)) { const s = load(key(meta.id)); if (s) meta.local[k] = JSON.parse(s); }
+    docs.push(meta);
+    files.push({ name: meta.file, blob: meta.kind === 'text' ? new Blob([text || '']) : data });
+  }
+  const json = JSON.stringify({ app: 'pocket-docs', backup: 1, version: APP_VERSION, created: Date.now(), docs });
+  return makeZip([{ name: 'backup.json', blob: new Blob([json]) }, ...files]);
+}
+// A backup is a file from outside, so take over only what a document can have.
+function cleanDoc(m) {
+  const kinds = { text: ['txt', 'md', 'docx', 'odt', 'epub'], pdf: ['pdf'], sheet: Object.keys(SHEET_TYPES) };
+  if (!m || typeof m.id !== 'string' || !/^[\w-]{1,80}$/.test(m.id) || !Object.hasOwn(kinds, m.kind) || !kinds[m.kind].includes(m.format)) return null;
+  if (typeof m.file !== 'string' || !Number.isFinite(m.created) || !Number.isFinite(m.updated)) return null;
+  const doc = { id: m.id, name: String(m.name || 'Untitled').slice(0, 300), kind: m.kind, format: m.format, created: m.created, updated: m.updated, saved: true };
+  if (typeof m.hash === 'string') doc.hash = m.hash;
+  if (typeof m.notice === 'string') doc.notice = m.notice;
+  if (m.pinned === true) doc.pinned = true;
+  if (m.kind === 'sheet') {
+    doc.edits = {};
+    for (const [name, cells] of Object.entries(m.edits || {})) {
+      const ok = Object.entries(cells || {}).filter(([a, c]) => /^[A-Z]{1,3}\d{1,7}$/.test(a) && (c === null || (c.t === 'n' && Number.isFinite(c.v)) || (c.t === 's' && typeof c.v === 'string')));
+      doc.edits[name] = Object.fromEntries(ok.map(([a, c]) => [a, c && { t: c.t, v: c.v, ...(typeof c.z === 'string' ? { z: c.z } : {}) }]));
+    }
+  }
+  return doc;
+}
+// Bookmarks, reading place and column widths: only where this phone has none for that document.
+function restoreLocal(id, local) {
+  const { pos, bm, cw } = local || {};
+  const put = (key, val) => { if (load(key(id)) === null) store(key(id), JSON.stringify(val)); };
+  if (pos && typeof pos === 'object') put(posKey, pos);
+  if (Array.isArray(bm)) { const l = bm.filter((b) => typeof b?.name === 'string' && b.pos && typeof b.pos === 'object'); if (l.length) put(bmKey, l); }
+  if (cw && typeof cw === 'object') {
+    const w = Object.entries(cw).map(([s, cols]) => [s, Object.fromEntries(Object.entries(cols || {}).filter(([c, px]) => /^\d+$/.test(c) && Number.isFinite(px)))]);
+    if (w.length) put(cwKey, Object.fromEntries(w));
+  }
+}
+const plural = (n) => n + (n === 1 ? ' document' : ' documents');
+let backupBusy = false;
+$('backupBtn').onclick = async () => {
+  if (backupBusy) return;
+  const n = (await dbAll()).length, last = +load('lastBackup');
+  const choice = await ask({
+    title: 'Backup',
+    message: `“Back up” saves ${plural(n)} with bookmarks and changes in one file, in your phone’s Downloads folder. Keep a copy somewhere else too. Anyone who has the file can read it.\n\nLast backup on this phone: ` + (last ? fmtDate(last) : 'none yet') + '.',
+    buttons: [{ label: 'Restore', value: 'restore' }, { label: 'Cancel', value: null }, ...(n ? [{ label: 'Back up', value: 'backup', primary: true }] : [])],
+  });
+  if (choice === 'restore') { $('restoreInput').click(); return; }
+  if (choice !== 'backup') return;
+  backupBusy = true;
+  toast('Making the backup…');
+  try {
+    const d = new Date(), two = (x) => String(x).padStart(2, '0');
+    const name = `pocket-docs-backup-${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}.zip`;
+    if (await download(await makeBackup(), name)) {
+      store('lastBackup', String(Date.now()));
+      toast('Backup saved: ' + plural(n));
+    }
+  } catch (err) { console.error(err); await info('Backup failed', err?.message || String(err)); }
+  finally { backupBusy = false; }
+};
+$('restoreInput').onchange = () => {
+  const file = $('restoreInput').files[0];
+  $('restoreInput').value = '';
+  if (file) restoreBackup(file);
+};
+async function restoreBackup(file) {
+  if (backupBusy) return;
+  backupBusy = true;
+  let added = 0;
+  try {
+    const get = await readZip(file);
+    const b = JSON.parse(new TextDecoder().decode(await get('backup.json')));
+    if (b?.app !== 'pocket-docs' || !Array.isArray(b.docs)) throw new Error('This is not a Pocket Docs backup.');
+    if (b.backup !== 1) throw new Error('This backup comes from a newer Pocket Docs. Update the app first.');
+    const here = new Map((await dbAll()).map((d) => [d.id, d]));
+    const todo = [];
+    let same = 0, copies = 0, broken = 0;
+    for (const m of b.docs) {
+      const doc = cleanDoc(m);
+      if (!doc) { broken++; continue; }
+      const mine = here.get(doc.id);
+      if (mine && mine.updated !== doc.updated) { // changed here or in the backup: add the backup's one next to it
+        doc.id += '-' + doc.updated.toString(36);
+        doc.name += ' (from backup)';
+        if (!here.has(doc.id)) copies++;
+      }
+      if (here.has(doc.id)) { same++; restoreLocal(doc.id, m.local); } else todo.push([doc, m]);
+    }
+    const about = `Backup from ${fmtDate(+b.created || 0)} with ${plural(b.docs.length)}.\n\n`;
+    const skipped = broken ? `\n${plural(broken)} can’t be read and will be left out.` : '';
+    if (!todo.length) { await renderList(); await info('Nothing to restore', about + (same ? 'Everything in it is already here.' : 'It has no documents that can be restored.') + skipped); return; }
+    const ok = await ask({
+      title: 'Restore ' + plural(todo.length) + '?',
+      message: about + `New here: ${todo.length - copies}\nDifferent here: ${copies}${copies ? ' (added with “from backup” in the name)' : ''}\nAlready here: ${same}${skipped}\n\nNothing on this phone is changed or deleted.`,
+      buttons: [{ label: 'Cancel', value: false }, { label: 'Restore', value: true, primary: true }],
+    });
+    if (!ok) return;
+    let damaged = 0;
+    for (const [doc, m] of todo) {
+      toast(`Restoring ${added + damaged + 1} of ${todo.length}…`);
+      let buf;
+      try { buf = await get(m.file); } catch { damaged++; continue; }
+      if (doc.kind === 'text') doc.text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
+      else doc.data = new Blob([buf], { type: doc.kind === 'pdf' ? 'application/pdf' : SHEET_TYPES[doc.format] });
+      await dbPut(doc);
+      restoreLocal(doc.id, m.local);
+      added++;
+    }
+    askPersist();
+    await renderList();
+    if (damaged) await info('Restored ' + plural(added), 'Could not be restored, because the backup file is damaged there: ' + plural(damaged) + '.');
+    else toast('Restored ' + plural(added));
+  } catch (err) {
+    console.error(err);
+    await renderList();
+    await info('Restore stopped', (err instanceof SyntaxError ? 'This is not a Pocket Docs backup.' : err?.message || String(err)) + (added ? `\n\nRestored before that: ${plural(added)}.` : ''));
+  } finally { backupBusy = false; }
+}
+
 /* ---------- Android app (tools/apk, from GitHub Releases / Obtainium) ---------- */
 // In the app the page gets window.PDNative (tools/apk/MainActivity.java). It does what a WebView can't:
 // "Export" saves to Downloads, and files from "Open with Pocket Docs" or other apps' Share menu come in here.
@@ -2303,11 +2556,25 @@ function blobToBase64(blob) {
   });
 }
 async function saveInApp(blob, filename) {
+  let ok = false;
   try {
-    const ok = window.PDNative.saveFile(filename, blob.type || '', await blobToBase64(blob));
-    toast(ok ? 'Saved to Downloads: ' + filename : 'Couldn’t save the file');
-  } catch { toast('Couldn’t save the file'); }
+    if (window.PDNative.beginFile) ok = await sendToApp(blob, filename, false);
+    else if (blob.size <= MAX_FILE) ok = window.PDNative.saveFile(filename, blob.type || '', await blobToBase64(blob));
+    else { await appTooOld('Saving more than 100 MB'); return false; }
+  } catch { ok = false; }
+  toast(ok ? 'Saved to Downloads: ' + filename : 'Couldn’t save the file');
+  return ok;
 }
+// Gives a file to the app in 2 MB pieces; the app saves it to Downloads or opens Android's Share menu with it.
+async function sendToApp(blob, filename, share) {
+  const app = window.PDNative, id = app.beginFile(filename);
+  if (!id) return false;
+  for (let at = 0; at < blob.size; at += APP_CHUNK) {
+    if (!app.writeChunk(id, await blobToBase64(blob.slice(at, at + APP_CHUNK)))) { app.dropFile(id); return false; }
+  }
+  return app.endFile(id, share);
+}
+const appTooOld = (what) => info('Update the app first', what + ' needs a newer Pocket Docs Android app. Install the update from Obtainium, then try again.');
 // Reads an incoming file from the app in 2 MB pieces (one huge string could stop the app).
 const APP_CHUNK = 2 * 1024 * 1024;
 async function readIncoming(item) {
@@ -2374,7 +2641,7 @@ window.pdIncoming = async () => {
 };
 
 /* ---------- Start ---------- */
-const APP_VERSION = 21; // keep in step with VERSION in sw.js
+const APP_VERSION = 22; // keep in step with VERSION in sw.js
 $('version').textContent = 'Pocket Docs · version ' + APP_VERSION;
 askPersist();
 const storageFailed = () => { $('emptyMsg').textContent = 'Storage unavailable'; $('emptyMsg').hidden = false; };

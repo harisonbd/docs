@@ -18,6 +18,7 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.BridgeActivity;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -36,6 +37,8 @@ import org.json.JSONObject;
 // 2. Files from "Open with Pocket Docs" and from other apps' Share menu: they are copied to the app's cache folder,
 //    then the page takes them with takeIncoming / readChunk / dropIncoming (in pieces, so big PDFs do not need one
 //    huge string). The page asks "Add <name>?" for shared files, as on the website.
+// 3. v22: beginFile / writeChunk / endFile / dropFile: the page gives a file in pieces (a big backup does not need one
+//    huge string); then it is saved to Downloads, or Android's Share menu opens with it ("Share").
 // Plus the phone's Back key goes one step back in the page, as in Label Check.
 public class MainActivity extends BridgeActivity {
     private static final long MAX_FILE = 100L * 1024 * 1024;   // same limit as the page (100 MB)
@@ -43,6 +46,8 @@ public class MainActivity extends BridgeActivity {
     private final Object lock = new Object();
     private final List<JSONObject> pending = new ArrayList<>(); // waiting for the page
     private final Map<String, File> files = new HashMap<>();    // id -> copy in the cache folder
+    private final Map<String, File> outgoing = new HashMap<>(); // id -> file that the page is writing
+    private final Map<String, String> outNames = new HashMap<>();
     private int counter = 0;
 
     @Override
@@ -63,6 +68,7 @@ public class MainActivity extends BridgeActivity {
             }
         });
         clearDir(new File(getCacheDir(), "incoming"));     // copies left from an earlier start
+        clearDir(new File(getCacheDir(), "outgoing"));
         if (savedInstanceState == null) receive(getIntent());
         setIntent(new Intent());                            // do not take the same file again
     }
@@ -205,18 +211,41 @@ public class MainActivity extends BridgeActivity {
         return o;
     }
 
-    private boolean shareFile(String name, String mime, byte[] data) {
+    private static String cleanName(String name) {
+        String safe = (name == null ? "" : name).replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001f]+", "_").trim();
+        if (safe.isEmpty() || safe.equals(".") || safe.equals("..")) return "document";
+        if (safe.length() <= 80) return safe;                // a very long name can not be a file name
+        int dot = safe.lastIndexOf('.');
+        String ext = dot > 0 && safe.length() - dot <= 6 ? safe.substring(dot) : "";
+        return safe.substring(0, 80 - ext.length()).trim() + ext;
+    }
+
+    // The type comes from the file ending, so Android keeps the name as it is (no extra ".txt").
+    private static String typeOf(String name) {
+        int dot = name.lastIndexOf('.');
+        String ext = dot > 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+        if (type == null && ext.equals("md")) type = "text/markdown";
+        return type == null ? "application/octet-stream" : type;
+    }
+
+    private File newOutgoing(String id) throws Exception {
+        File dir = new File(getCacheDir(), "outgoing");
+        if (!dir.exists() && !dir.mkdirs()) throw new Exception("no cache folder");
+        return new File(dir, id);
+    }
+
+    // Opens Android's Share menu with this file. The copy in cache/share stays until the next share.
+    private boolean shareFile(File from, String name) {
         try {
             File dir = new File(getCacheDir(), "share");
             if (!dir.exists() && !dir.mkdirs()) return false;
             clearDir(dir);
             File file = new File(dir, name);
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                out.write(data);
-            }
+            if (!from.renameTo(file)) return false;
             Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", file);
             Intent send = new Intent(Intent.ACTION_SEND);
-            send.setType(mime);
+            send.setType(typeOf(name));
             send.putExtra(Intent.EXTRA_STREAM, uri);
             send.setClipData(ClipData.newRawUri(name, uri));
             send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -224,6 +253,34 @@ public class MainActivity extends BridgeActivity {
             runOnUiThread(() -> startActivity(chooser));
             return true;
         } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // Saves to Downloads (Android 10 and newer, no permission needed). Older Android: the share menu.
+    private boolean saveToDownloads(File from, String name) {
+        if (Build.VERSION.SDK_INT < 29) return shareFile(from, name);
+        ContentResolver r = getContentResolver();
+        Uri uri = null;
+        try {
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, typeOf(name));
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) return false;
+            try (InputStream in = new FileInputStream(from); OutputStream out = r.openOutputStream(uri)) {
+                if (out == null) throw new Exception("no output");
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            v.clear();
+            v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            r.update(uri, v, null, null);
+            return true;
+        } catch (Exception e) {
+            if (uri != null) r.delete(uri, null, null);
             return false;
         }
     }
@@ -272,42 +329,73 @@ public class MainActivity extends BridgeActivity {
             if (f != null) f.delete();
         }
 
-        // "Export": save to Downloads (Android 10 and newer, no permission needed). Older Android: the share menu.
+        // A file from the page, in pieces: beginFile gives an id ("" = error), writeChunk adds base64 data,
+        // endFile saves it to Downloads (share = false) or opens the Share menu (share = true).
+        @JavascriptInterface
+        public String beginFile(String name) {
+            try {
+                synchronized (lock) {
+                    String id = "o" + (++counter) + "-" + System.currentTimeMillis();
+                    File f = newOutgoing(id);
+                    if (!f.createNewFile()) return "";
+                    outgoing.put(id, f);
+                    outNames.put(id, cleanName(name));
+                    return id;
+                }
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean writeChunk(String id, String base64) {
+            File f;
+            synchronized (lock) {
+                f = outgoing.get(id);
+            }
+            if (f == null) return false;
+            try (FileOutputStream out = new FileOutputStream(f, true)) {
+                out.write(Base64.decode(base64, Base64.DEFAULT));
+                return true;
+            } catch (Exception e) {
+                return false;                               // for example: the phone is full
+            }
+        }
+
+        @JavascriptInterface
+        public boolean endFile(String id, boolean share) {
+            File f;
+            String name;
+            synchronized (lock) {
+                f = outgoing.remove(id);
+                name = outNames.remove(id);
+            }
+            if (f == null) return false;
+            boolean ok = share ? shareFile(f, name) : saveToDownloads(f, name);
+            f.delete();
+            return ok;
+        }
+
+        @JavascriptInterface
+        public void dropFile(String id) {
+            File f;
+            synchronized (lock) {
+                f = outgoing.remove(id);
+                outNames.remove(id);
+            }
+            if (f != null) f.delete();
+        }
+
+        // "Export" as one string: a page from before v22 (still in the phone's cache) uses this.
         @JavascriptInterface
         public boolean saveFile(String name, String mime, String base64) {
-            try {
-                byte[] data = Base64.decode(base64, Base64.DEFAULT);
-                String safe = (name == null ? "" : name).replaceAll("[\\\\/:*?\"<>|\\u0000-\\u001f]+", "_").trim();
-                if (safe.isEmpty()) safe = "document";
-                int dot = safe.lastIndexOf('.');
-                String ext = dot > 0 ? safe.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
-                // The type comes from the file ending, so Android keeps the name as it is (no extra ".txt").
-                String type = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
-                if (type == null) type = "application/octet-stream";
-                if (Build.VERSION.SDK_INT >= 29) {
-                    ContentResolver r = getContentResolver();
-                    ContentValues v = new ContentValues();
-                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, safe);
-                    v.put(MediaStore.MediaColumns.MIME_TYPE, type);
-                    v.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                    Uri uri = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-                    if (uri == null) return false;
-                    try (OutputStream out = r.openOutputStream(uri)) {
-                        if (out == null) throw new Exception("no output");
-                        out.write(data);
-                    } catch (Exception e) {
-                        r.delete(uri, null, null);
-                        return false;
-                    }
-                    v.clear();
-                    v.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    r.update(uri, v, null, null);
-                    return true;
-                }
-                return shareFile(safe, type, data);
-            } catch (Exception e) {
+            String id = beginFile(name);
+            if (id.isEmpty()) return false;
+            if (!writeChunk(id, base64)) {
+                dropFile(id);
                 return false;
             }
+            return endFile(id, false);
         }
     }
 }
