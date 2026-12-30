@@ -15,6 +15,17 @@ permissions:
   contents: read
 
 jobs:
+  # Goes red if sw.js can delete another app's cache, or if a page or sw.js loads a script from another address.
+  # Uses the Node that is already on GitHub's computer: nothing is installed.
+  shared-address:
+    name: Shared address (own caches only, own scripts only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test
+        run: node tools/shared-address-test.mjs
+
   code:
     name: Code scan (Semgrep, JavaScript and secret rules)
     runs-on: ubuntu-24.04
